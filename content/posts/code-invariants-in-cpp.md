@@ -1,5 +1,5 @@
 ---
-draft: true
+draft: false
 date: 2026-07-15T13:40:20+02:00
 title: "Code invariants in C++"
 tags: ["cpp", "assembly", "compilers", "clang"]
@@ -64,14 +64,105 @@ Ideally we would love to be able to determine beforehand if our program would be
 
 Contract programming treats the relationship between a function and it's caller as a formal relationship. The caller is expected to respect certain invariants (e.g. never call a function with a null pointer, or ensure that all passed integers are positive). But assuming these invariants holds is obviously gonna lead to bugs when the caller isn't aware of the contract.
 
-So instead we can write code that asserts on these invariants:
+[Section 3 Assert Assume Example, make it a step by step example (is this to complex though)]
+So instead we can write code that asserts on these invariants. As an example let's take a look at a simple function:
 
 ```c++
-void SquareRootArray(int32_t* input, int32_t* out, std::size_t len) {
-    assert(len(input) = len)
-    assert(len(output) = len)
-    for (std::size_t i = 0; i < len; i++) {
-        out[i] =
-    }
+int bucket(int x) {
+    return x % 16;
 }
 ```
+
+This code simply buckets an integer. Variations of this code can be found e.g. in Radix Sort, Sharding algorithms, indexing files, etc. There are a few issues with this simple snippet right now:
+
+1. Divide by zero is UB (and most likely the compiler asusmes it will be not equal to 0).
+2. Dividing by negative number is a separate case that the compiler needs to deal with. C++ has a "truncate to zero behaviour" where negative numbers are rounded up towards zero (e.g. -7 % 2 = -3, unrounded values -3.5).
+
+Probably the intent of the creator of the function here is to support only positive numbers.
+
+The first improvement we can do is to ensure the contract is explicit.
+
+```c++
+int bucket(int x) {
+    assert(x > 0);
+    return x % 16;
+}
+```
+
+The code now has a way to prevent the input and output from being mismatched given that we are running on a build that has assertions enabled. It provides a clear
+contract to the caller: x should be greater than zero.
+
+[Compiling that code](https://godbolt.org/z/YMPsoqf5f) would give the following assembly:
+```asm
+"bucket(int)":
+        mov     edx, edi
+        sar     edx, 31
+        shr     edx, 28
+        lea     eax, [rdi+rdx]
+        and     eax, 15
+        sub     eax, edx
+        ret
+```
+
+The algorithm in assembly essentially calculates a bias (0 for postive numbers, 15 for negative numbers) using a branchless algorithm as C++ has to truncate towards zero.
+The bias is then added to the value, anded with 15 and substracted from the remaining value, which should give the modulo.
+
+To translate the assembly line by line:
+1. Load the x value into the edx register
+2. Shift edx right by 31 bits, filling edx with the sign bit, all zeroes for non-negative x, all 1 for negative x.
+3. Shift right again, but doing a logical right shift of 28, leaving 4 bits set and the rest all zeroes. This calculates the bias (15 for negative numbers)
+4. Lea (load effective address) is used as a trick for addition by the compiler here. lea can add two numbers and store it in a register in a single instruction, otherwise an add and mov instruction would be needed. In this case it adds the lower 32-bit parts (rdi and rdx) of the numbers we computed before. This adds the bias to the original number, which is what we are interested in.
+5. Next the result of the addition is ANDed with the bias (e.g. for negative numbers (x + 15) & 15)
+6. Subtract the bias again (which was calculated and stored in edx)
+
+This is a lot of instructions to deal with negative numbers (and C++'s behaviour to truncate to zero). But our intent was to make sure that the caller would only pass non-negative values.
+
+There are two problems:
+1. The contract is only enabled when assertions are enabled.
+2. The compiler is not aware of the contract.
+
+
+[TODO think were to place this discusssion section]
+For the first problem it depends on how much controle you have over the caller. Are you developing an internal library? If so most likely it is feasable to run
+exhaustive testing on assert builds (using techniques such as Property Based Testing and Fuzzing) to validate that no input to the program leads to an invalid contract
+with the function.
+
+But if you are developing an external library? Honestly, this might not be the right approach. You will move the responsibility of validation to other engineers who might not be aware of the need to validate all inputs via assertion builds.
+And keeping assertions on negates all the performance benefits, it just introduces a runtime safety check.
+
+Note that for the first we could also signal the intent by using unsigned integers. This would also provide the right hints to the compiler.
+The problem is a bit contrived in that sense, but e.g. you can imagine a situation where the input type is given as an integer and you don't want to cast the integer to an unsigned int.
+
+To signal the intent to the compiler we can use a new attribute in C++ (since C++ 23): [assume](https://en.cppreference.com/cpp/language/attributes/assume):
+
+```c++
+int bucket(int x) {
+    assert(x > 0);
+    [[assume(x > 0)]];
+    return x % 16;
+}
+```
+
+As stated in the documentation this does exactly what we intend: It provides hints to the compiler that it can assume x > 0 and use that information to potentially optimise the code.
+
+Before C++ 23 you would have to rely on clang's `__builtin_assume` function or build an equivalent yourself:
+
+```c++
+void assume(bool pred) {
+    if (!pred)
+        __builtin_unreachable();
+}
+```
+
+This would return the [following assembly](https://godbolt.org/z/8GxzoehM8):
+
+```asm
+bucket(int):
+        mov     eax, edi
+        and     eax, 15
+        ret
+```
+
+Now we can actually use the regular modulo calculation: AND the number with the bias directly. We don't have to deal with C++'s truncation towards zero and the compiler is now aware of the fact that numbers
+
+[TODO show benchmark results]
