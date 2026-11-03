@@ -163,6 +163,79 @@ bucket(int):
         ret
 ```
 
-Now we can actually use the regular modulo calculation: AND the number with the bias directly. We don't have to deal with C++'s truncation towards zero and the compiler is now aware of the fact that numbers
+Now we can actually use the regular modulo calculation: AND the number with the bias directly. We don't have to deal with C++'s truncation towards zero and the compiler is now assuming no negative numbers will be passed.
 
-[TODO show benchmark results]
+We can see the impact using a benchmark. The example below uses the [Google C++ Benchmark library](https://github.com/google/benchmark):
+
+
+```c++
+#include <benchmark/benchmark.h>
+#include <cassert>
+
+int bucket1(int x) { return x % 16; }
+
+int bucket2(int x) {
+  assert(x > 0);
+  return x % 16;
+}
+
+int bucket3(int x) {
+  assert(x > 0);
+  [[assume(x > 0)]];
+  return x % 16;
+}
+
+static void BM_Bucket(benchmark::State &state) {
+  int x = static_cast<int>(state.range(0));
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(x);
+    x = bucket1(x) + 17;
+  }
+}
+
+BENCHMARK(BM_Bucket)->Arg(9);
+
+static void BM_BucketAssert(benchmark::State &state) {
+  int x = static_cast<int>(state.range(0));
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(x);
+    x = bucket2(x) + 17;
+  }
+}
+
+BENCHMARK(BM_BucketAssert)->Arg(9);
+
+static void BM_BucketAssertAssume(benchmark::State &state) {
+  int x = static_cast<int>(state.range(0));
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(x);
+    x = bucket3(x) + 17;
+  }
+}
+
+BENCHMARK(BM_BucketAssertAssume)->Arg(9);
+
+BENCHMARK_MAIN();
+```
+
+Note that you have to be careful in writing the benchmark loop. It is very easy for the compiler to hoist the computation out of the loop.
+
+For example results, this is what I got running these tests on my Apple M4 Max:
+
+
+```console
+Run on (14 X 24 MHz CPU s)
+CPU Caches:
+  L1 Data 64 KiB
+  L1 Instruction 128 KiB
+  L2 Unified 4096 KiB (x14)
+Load Average: 2.56, 2.39, 2.77
+------------------------------------------------------------------
+Benchmark                        Time             CPU   Iterations
+------------------------------------------------------------------
+BM_Bucket/9                   1.99 ns         1.99 ns    326766303
+BM_BucketAssert/9             1.98 ns         1.98 ns    353508721
+BM_BucketAssertAssume/9       1.14 ns         1.14 ns    583906900
+```
+
+A small but noticable impact. 
