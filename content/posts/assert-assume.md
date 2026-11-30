@@ -2,7 +2,7 @@
 draft: false
 date: 2026-07-15T13:40:20+02:00
 title: "Signaling intent to the compiler using [[assume]] in C++"
-tags: ["cpp", "assembly", "compilers", "clang", "gcc"]
+tags: ["cpp", "assembly", "compilers", "gcc"]
 abstract: "C++ (and C) get a bad reputation for undefined behaviour. Under undefined behaviour the programming specification doesn't mandate any behaviour, so the compiler is free to decide what the program does. This can lead to serious issues, such as critical security flaws or segfaults. But it also enables performance optimisations that are not possible in languages that enforce runtime checks to prevent undefined behaviour. In this post I will give some examples on how you can influence the compiler to optimise the code, while still maintaining certain invariants (e.g. x > 0) for the code"
 ---
 
@@ -51,9 +51,7 @@ The code now has a way to prevent the input and output from being mismatched giv
 
 ## Is that all?
 
-[TODO add a comparison between assertions on and assertions off]
-
-[Compiling that code](https://godbolt.org/z/YMPsoqf5f) would give the following assembly (with -DNDEBUG so assertions are disabled):
+[Compiling that code](https://godbolt.org/z/cYh85YK3a) would give the following assembly (with -DNDEBUG so assertions are disabled):
 ```asm
 "bucket(int)":
         mov     edx, edi
@@ -76,9 +74,36 @@ To translate the assembly line by line:
 5. Next the result of the addition is ANDed with the Mmsk (e.g. for negative numbers (x + 15) & 15)
 6. Subtract the bias again (which was calculated and stored in edx)
 
-This is a lot of instructions to deal with negative numbers (and C++'s behaviour to truncate to zero). But our intent was to make sure that the caller would only pass non-negative values. There is a big problem: the compiler is not aware of the contract.
+This is a lot of instructions to deal with negative numbers (and C++'s behaviour to truncate to zero). But our intent was to make sure that the caller would only pass non-negative values. There is a big problem: the compiler is not aware of the contract. Part of that is because we compiled with `-DNDEBUG` so the assertion is removed. The [same assembly with -DDEBUG](https://godbolt.org/z/5Pe1K4cr5) removes the assembly lines related to dealing with negative numbers:
 
-To signal the intent to the compiler we can use a new attribute in C++ (since C++ 23): [assume](https://en.cppreference.com/cpp/language/attributes/assume).
+```asm
+.LC0:
+        .string "int bucket(int)"
+.LC1:
+        .string "/app/example.cpp"
+.LC2:
+        .string "x >= 0"
+"bucket(int)":
+        test    edi, edi
+        js      .L7
+        mov     eax, edi
+        and     eax, 15
+        ret
+.L7:
+        push    rax
+        mov     ecx, OFFSET FLAT:.LC0
+        mov     edx, 4
+        mov     esi, OFFSET FLAT:.LC1
+        mov     edi, OFFSET FLAT:.LC2
+        call    "__assert_fail"
+```
+
+Now the compiler can actually use the regular modulo calculation: AND the number with the mask directly. There is no need to deal with C++'s truncation towards zero and the compiler is now assuming no negative numbers will be passed.
+The cost is clear though: There is a guard that tests (in runtime) whether x >= 0 and if so, calls `_assert_fail`. There is a reason assert builds are often CI-only: they help guard against incorrect calls of certain functins but the cost in production is heavy.
+It would lead to similar performance costs languages like Java pay for e.g. no nil pointer dereferences (i.e. always guarding against nil).
+
+Ideally we need a mechanism to signal our contract to the compiler without having to add a guard at runtime. Assuming we use our assertion builds to ensure our code respects the contract, there is no need to have them enabled in production.
+But the compiler still needs some help. That is why we can use a new attribute in C++ (since C++ 23): [assume](https://en.cppreference.com/cpp/language/attributes/assume).
 
 ```c++
 int bucket(int x) {
@@ -88,10 +113,9 @@ int bucket(int x) {
 }
 ```
 
-As stated in the documentation this does exactly what we intend: It provides hints to the compiler that it can assume x >= 0 and use that information to potentially optimise the code.
+As stated in the documentation this does exactly what we intend: It provides hints to the compiler that it can assume x >= 0 and use that information to potentially optimise the code. It helps signal our intent, even if the assertions are disabled.
 
 > For the bucket function we could also signal the intent by using unsigned integers. This would also provide the right hints to the compiler. The problem is a bit contrived in that sense, but e.g. you can imagine a situation where the input type is given as an integer and you don't want to cast the integer to an unsigned int.
-
 
 Before C++ 23 you would have to rely on clang's `__builtin_assume` function or build an equivalent yourself:
 
@@ -102,7 +126,7 @@ void assume(bool pred) {
 }
 ```
 
-This would return the [following assembly](https://godbolt.org/z/8GxzoehM8):
+This would return the [following assembly](https://godbolt.org/z/nE6E6Kboc):
 
 ```asm
 bucket(int):
@@ -111,12 +135,12 @@ bucket(int):
         ret
 ```
 
-Now we can actually use the regular modulo calculation: AND the number with the mask directly. We don't have to deal with C++'s truncation towards zero and the compiler is now assuming no negative numbers will be passed.
+As you can see `bucket(int) now uses the same modulo strategy as with the assertions build, but without the runtime guard and associated overhead. This does have a side effect: calling the function with negative numbers now becomes undefined behaviour. Our asserts should guard against that: running the build with asserts enabled (in e.g. CI) to help catch incorrect calls of the function early and guard at the boundaries.
 
-This does have a side effect: calling the function with negative numbers now becomes undefined behaviour. Our asserts should guard against that: running the build with asserts enabled (in e.g. CI) to help catch incorrect calls of the function early and guard at the boundaries.
+## Benchmarking
 
-We can see the impact of assume using a benchmark. The example below uses the [Google C++ Benchmark library](https://github.com/google/benchmark):
-
+[TODO rerun on ubuntu vm, arm is weird]
+We can see the impact of assume using a benchmark. The example below uses the [Google C++ Benchmark library](https://github.com/google/benchmark) and is compiled with `-DDEBUG` to make sure we measure the impact of assertions:
 
 ```c++
 #include <benchmark/benchmark.h>
@@ -168,7 +192,7 @@ BENCHMARK(BM_BucketAssertAssume)->Arg(9);
 BENCHMARK_MAIN();
 ```
 
-Note that you have to be careful in writing the benchmark loop. It is very easy for the compiler to hoist the computation out of the loop.
+> Note that you have to be careful in writing the benchmark loop. It is very easy for the compiler to hoist the computation out of the loop.
 
 For example results, this is what I got running these tests on my Apple M4 Max:
 
@@ -188,4 +212,57 @@ BM_BucketAssert/9             1.98 ns         1.98 ns    353508721
 BM_BucketAssertAssume/9       1.14 ns         1.14 ns    583906900
 ```
 
-A small but noticable impact.
+A small but noticable impact for using assume. Note that the results of the bucket function with `assert` is the same as the regular bucket function.
+
+```c++
+#include <benchmark/benchmark.h>
+#include <cassert>
+#include <random>
+
+static void RandomArgs(benchmark::Benchmark *b) {
+  std::mt19937 rng(std::random_device{}());
+  std::uniform_int_distribution<int64_t> dist(-100, 100);
+  for (int i = 0; i < 8; ++i) { // 8 random arg values
+    b->Arg(dist(rng));
+  }
+}
+
+
+int bucket2(int x) {
+  assert(x >= 0);
+  return x % 16;
+}
+
+
+static void BM_BucketAssert(benchmark::State &state) {
+  int x = static_cast<int>(state.range(0));
+  for (auto _ : state) {
+    benchmark::DoNotOptimize(x);
+    x = bucket2(x) + 17;
+  }
+}
+
+BENCHMARK(BM_BucketAssert)->Apply(RandomArgs);
+```
+
+To test the impact we have to be careful to avoid branch prediction from being too succesfull
+
+```console
+Run on (14 X 24 MHz CPU s)
+CPU Caches:
+  L1 Data 64 KiB
+  L1 Instruction 128 KiB
+  L2 Unified 4096 KiB (x14)
+Load Average: 3.48, 3.41, 3.08
+--------------------------------------------------------------
+Benchmark                    Time             CPU   Iterations
+--------------------------------------------------------------
+BM_BucketAssert/6         3.37 ns         3.37 ns    207446182
+BM_BucketAssert/-13       3.40 ns         3.40 ns    207007678
+BM_BucketAssert/-42       3.41 ns         3.40 ns    207833209
+BM_BucketAssert/-98       3.44 ns         3.44 ns    203372743
+BM_BucketAssert/-6        3.42 ns         3.42 ns    207668223
+BM_BucketAssert/-48       3.43 ns         3.42 ns    207419904
+BM_BucketAssert/36        3.46 ns         3.46 ns    206422238
+BM_BucketAssert/-19       3.39 ns         3.39 ns    206843007
+```
