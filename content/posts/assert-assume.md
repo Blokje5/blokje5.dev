@@ -3,7 +3,7 @@ draft: false
 date: 2026-07-15T13:40:20+02:00
 title: "Signaling intent to the compiler using [[assume]] in C++"
 tags: ["cpp", "assembly", "compilers", "gcc"]
-abstract: "C++ (and C) get a bad reputation for undefined behaviour. Under undefined behaviour the programming specification doesn't mandate any behaviour, so the compiler is free to decide what the program does. This can lead to serious issues, such as critical security flaws or segfaults. But it also enables performance optimisations that are not possible in languages that enforce runtime checks to prevent undefined behaviour. In this post I will give some examples on how you can influence the compiler to optimise the code, while still maintaining certain invariants (e.g. x > 0) for the code"
+abstract: "This blog post explores the C++23 [[assume]] attribute as a way to communicate code invariants to the compiler for better optimization. It explains why it is great in combination with assert."
 ---
 
 ## Introduction
